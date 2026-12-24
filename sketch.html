@@ -328,11 +328,11 @@ function growToLabel(e) { // make room for a label that is taller than its shape
 }
 
 /* ---------- pen smoothing ---------- */
-// Removes hand jitter. Each point is averaged with its neighbours twice: gently and strongly.
-// Where both agree the difference was only wobble, so the strong one wins; where they
-// disagree it is a real corner or a small letter, so the gentle one keeps its shape.
-const STEP = 3; // all in screen pixels; a mouse wobbles more than a stylus, so it gets more help
-const FEEL = { stylus: { gentle: 4.5, strong: 20, wobble: [2.5, 6] }, mouse: { gentle: 8, strong: 22, wobble: [3.5, 8] } };
+// Removes hand jitter without rounding off handwriting. The stroke is smoothed at several
+// strengths, and each point takes the strongest one that barely moves it: straight and gently
+// curved parts get a lot, tight turns get almost none. Unmistakable corners are locked in place.
+const STEP = 2, STRENGTHS = [2, 5, 10, 20]; // screen pixels
+const DRIFT = { letters: [1, 2.4], drawings: [2.4, 5] }; // how far a point may move: fully, not at all
 function blur(pts, sigma) {
   const n = pts.length, R = Math.ceil(sigma * 2.5 / STEP), k = [];
   for (let j = 0; j <= R; j++) k.push(Math.exp(-((j * STEP / sigma) ** 2) / 2));
@@ -349,13 +349,7 @@ function soften(pts, sigma) { // blur, then give back most of what blurring shri
   const a = blur(pts, sigma), b = blur(a, sigma);
   return a.map((p, i) => [2 * p[0] - b[i][0], 2 * p[1] - b[i][1]]);
 }
-function feelFor(raw, z, max) { // ease off for tiny letters, up to the full strength for bigger ones
-  const b = bounds([{ t: 'pen', x: 0, y: 0, pts: raw }]), t = Math.max(0, Math.min(1, (Math.min(b.w, b.h) * z - 12) / 24)), min = FEEL.stylus;
-  const mix = (a, c) => a + (c - a) * t;
-  return { gentle: mix(min.gentle, max.gentle), strong: mix(min.strong, max.strong), wobble: [0, 1].map(i => mix(min.wobble[i], max.wobble[i])) };
-}
-function smooth(raw, z, feel = FEEL.mouse) {
-  const { gentle, strong, wobble } = feelFor(raw, z, feel);
+function smooth(raw, z) {
   const even = [[raw[0][0] * z, raw[0][1] * z]]; // evenly spaced copy, in screen pixels
   let need = STEP;
   for (let i = 1; i < raw.length; i++) {
@@ -366,15 +360,58 @@ function smooth(raw, z, feel = FEEL.mouse) {
   }
   const end = raw[raw.length - 1]; // finish exactly under the pointer
   if (need < STEP) even.push([end[0] * z, end[1] * z]);
-  if (even.length < 3) return raw;
-  const g = soften(even, gentle), s = soften(even, strong);
-  const keep = blur(g.map((p, i) => { const t = Math.max(0, Math.min(1, (Math.hypot(p[0] - s[i][0], p[1] - s[i][1]) - wobble[0]) / (wobble[1] - wobble[0]))); return [t * t * (3 - 2 * t), 0]; }), 6);
-  return g.map((p, i) => { const k = Math.max(0, Math.min(1, keep[i][0])); return [0, 1].map(c => Math.round((s[i][c] + (p[c] - s[i][c]) * k) / z * 100) / 100); });
+  if (even.length < 4) return raw;
+  // Smooth between corners only. A corner ends one piece and starts the next; the repeated point draws it sharp.
+  const b = bounds([{ t: 'pen', x: 0, y: 0, pts: even }]), size = Math.min(b.w, b.h), big = grow(size, 24, 56);
+  const drift = [0, 1].map(i => DRIFT.letters[i] + (DRIFT.drawings[i] - DRIFT.letters[i]) * big);
+  const cuts = [0, ...corners(even, size), even.length - 1], out = [];
+  for (let i = 1; i < cuts.length; i++) out.push(...smoothPiece(even.slice(cuts[i - 1], cuts[i] + 1), drift));
+  return out.map(p => p.map(v => Math.round(v / z * 100) / 100));
 }
-function settle(a) { if (a?.kind === 'pen' && a.fresh) { a.fresh = false; a.e.pts = smooth(a.raw, a.z, a.feel); } }
+const grow = (size, from, to) => Math.max(0, Math.min(1, (size - from) / (to - from)));
+function smoothPiece(pts, drift) {
+  if (pts.length < 3) return pts;
+  const base = soften(pts, STRENGTHS[0]);
+  let out = base;
+  for (const sigma of STRENGTHS.slice(1)) {
+    const s = soften(pts, sigma), prev = out;
+    const keep = blur(s.map((p, i) => { const t = Math.max(0, Math.min(1, (Math.hypot(p[0] - base[i][0], p[1] - base[i][1]) - drift[0]) / (drift[1] - drift[0]))); return [t * t * (3 - 2 * t), 0]; }), 3);
+    out = s.map((p, i) => { const k = Math.max(0, Math.min(1, keep[i][0])); return [0, 1].map(c => p[c] + (prev[i][c] - p[c]) * k); });
+  }
+  return out;
+}
+// Going out from a point both ways at once, the midpoint moves away steadily at a corner but slowly
+// at first on a curve. Fitting both patterns tells a real corner from the round top of a small letter.
+function corners(pts, size) {
+  const n = pts.length, arm = Math.round((8 + 6 * grow(size, 12, 36)) / STEP);
+  const score = pts.map((_, i) => {
+    const w = Math.min(arm, i, n - 1 - i);
+    if (w < Math.max(3, Math.ceil(arm / 2))) return 0;
+    const fit = f => { // least squares: midpoint = a + b * f(distance)
+      let sf = 0, sff = 0, rest = 0, slope = 0;
+      for (let j = 0; j <= w; j++) { sf += f(j); sff += f(j) ** 2; }
+      for (const c of [0, 1]) {
+        const mid = j => (pts[i + j][c] + pts[i - j][c]) / 2;
+        let sy = 0, sfy = 0;
+        for (let j = 0; j <= w; j++) { sy += mid(j); sfy += f(j) * mid(j); }
+        const m = ((w + 1) * sfy - sf * sy) / ((w + 1) * sff - sf * sf), a = (sy - m * sf) / (w + 1);
+        for (let j = 0; j <= w; j++) rest += (mid(j) - a - m * f(j)) ** 2;
+        slope = Math.hypot(slope, m);
+      }
+      return [rest, slope];
+    };
+    const [corner, slope] = fit(j => j), [curve] = fit(j => j * j);
+    const turn = 2 * Math.asin(Math.min(1, slope / STEP)) * 180 / Math.PI, sure = Math.log((curve + .15) / (corner + .15));
+    return turn > 95 && sure > 1 ? turn * (1 + sure) : 0;
+  });
+  const keep = [];
+  for (const i of score.map((_, i) => i).filter(i => score[i]).sort((a, b) => score[b] - score[a])) if (keep.every(j => Math.abs(i - j) >= arm * .7)) keep.push(i);
+  return keep.sort((a, b) => a - b);
+}
+function settle(a) { if (a?.kind === 'pen' && a.fresh) { a.fresh = false; a.e.pts = smooth(a.raw, a.z); } }
 
 /* ---------- ink: pen strokes that narrow to a point ---------- */
-const PEN = [2.4, 4.4, 8], TIP = .12;            // full width per size; width at the very end, as a share of it
+const PEN = [2.4, 4.4, 8], TIP = .18;            // full width per size; width at the very end, as a share of it
 const inkCache = new WeakMap();                  // pts array -> finished paths (pts is always replaced, never changed)
 function ink(e) {
   const W = PEN[e.s], old = inkCache.get(e.pts);
@@ -392,7 +429,7 @@ function ink(e) {
   const L = line[line.length - 1][2], body = new Path2D(), tips = new Path2D(), out = { W, body, tips };
   const dot = (x, y, r) => { tips.moveTo(x + r, y); tips.arc(x, y, r, 0, Math.PI * 2, true); };
   if (L < W) { dot(line[0][0], line[0][1], W * .6); inkCache.set(pts, out); return out; }
-  const head = Math.min(W * 6, L * .25), tail = Math.min(W * 14, L * .45);
+  const head = Math.min(W * 5, L * .15), tail = Math.min(W * 12, L * .3);
   const radius = s => { const t = Math.min(1, s / head, (L - s) / tail); return W / 2 * (TIP + (1 - TIP) * t * (2 - t)); };
   let open = false;
   for (let i = 1; i < line.length; i++) {
@@ -566,10 +603,10 @@ ta.addEventListener('blur', finish);
 function cancelAct() { if (act && act.kind !== 'pan') { els = JSON.parse(cur); sel = new Set([...sel].filter(byId)); } act = null; target = null; }
 function handleAt(p) { return handles().find(([, x, y]) => Math.hypot(p[0] - x, p[1] - y) < 10 / view.z)?.[0]; }
 
-function startPen(p, ev) {
+function startPen(p) {
   const e = { id: uid(), t: 'pen', x: p[0], y: p[1], w: 0, h: 0, ...style, f: 0, pts: [[0, 0]] };
   els.push(e); sel.clear();
-  act = { kind: 'pen', p, e, raw: [[0, 0]], z: view.z, feel: ev.pointerType === 'pen' ? FEEL.stylus : FEEL.mouse };
+  act = { kind: 'pen', p, e, raw: [[0, 0]], z: view.z };
 }
 // With the pen, holding Shift draws too: no mouse button to squeeze while writing.
 const shiftPen = ev => tool === 'pen' && ev.pointerType === 'mouse' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.buttons && !space;
@@ -598,7 +635,7 @@ cv.addEventListener('pointerdown', ev => {
   }
   else if (tool === 'eraser') { act = { kind: 'erase', p }; eraseAlong(p, p); }
   else if (tool === 'text') act = { kind: 'text', p };
-  else if (tool === 'pen') startPen(p, ev);
+  else if (tool === 'pen') startPen(p);
   else {
     const e = { id: uid(), t: tool, x: p[0], y: p[1], w: 0, h: 0, ...style };
     if (!SHAPES.includes(tool)) e.f = 0;
@@ -619,7 +656,7 @@ cv.addEventListener('pointermove', ev => {
     zoomAt(view.z * (m1[2] / (m0[2] || 1)), m1[0], m1[1]); return;
   }
   if (act?.byShift && !shiftPen(ev)) endShiftPen();
-  if (!act && shiftPen(ev)) { closeMenu(); startPen(p, ev); act.byShift = true; draw(); return; }
+  if (!act && shiftPen(ev)) { closeMenu(); startPen(p); act.byShift = true; draw(); return; }
   if (!act) { cursor(p); return; }
   if (act.kind === 'pan') { view.x = ev.clientX - act.x; view.y = ev.clientY - act.y; saveSoon(); draw(); return; }
   const dx = p[0] - act.p[0], dy = p[1] - act.p[1];
